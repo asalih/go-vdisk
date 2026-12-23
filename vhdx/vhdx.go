@@ -225,7 +225,7 @@ func (v *VHDX) ReadSectors(sector int64, count int64) ([]byte, error) {
 			if _, err := v.fh.Seek(off+int64(byteIdx), 0); err != nil {
 				return nil, err
 			}
-			sectorBitmap := make([]byte, (readCount+8-1)/8)
+			sectorBitmap := make([]byte, (bitIdx+readCount+8-1)/8)
 			if _, err := v.fh.Read(sectorBitmap); err != nil {
 				return nil, err
 			}

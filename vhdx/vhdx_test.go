@@ -244,3 +244,35 @@ func TestReadAtNegativeOffset(t *testing.T) {
 		t.Fatalf("ReadAt at -1 = %d, %v, want an error", n, err)
 	}
 }
+
+func TestReadAtDifferencing(t *testing.T) {
+	const sectorSize = 512
+	rnd := rand.New(rand.NewSource(1))
+	content := testRandomBytes(rnd, 4*testBlockSize)
+	parent := testImage{size: uint64(len(content)), sectorSize: sectorSize}
+	for off := 0; off < len(content); off += testBlockSize {
+		data := bytes.Clone(content[off : off+testBlockSize])
+		parent.blocks = append(parent.blocks, testBlock{state: PAYLOAD_BLOCK_FULLY_PRESENT, data: data})
+	}
+
+	child := testImage{size: parent.size, sectorSize: sectorSize, hasParent: true, blocks: make([]testBlock, 4)}
+	child.blocks[0] = testBlock{state: PAYLOAD_BLOCK_FULLY_PRESENT, data: testRandomBytes(rnd, testBlockSize)}
+	copy(content, child.blocks[0].data)
+	// Block 2 stays "not present": all of it comes from the parent.
+	for _, block := range []int{1, 3} {
+		data := testRandomBytes(rnd, testBlockSize)
+		inChild := make([]bool, testBlockSize/sectorSize)
+		// Runs of 1 to 40 sectors, so runs start and end inside bitmap bytes and also fill whole ones.
+		for s, present := 0, true; s < len(inChild); present = !present {
+			for end := min(s+1+rnd.Intn(40), len(inChild)); s < end; s++ {
+				inChild[s] = present
+				if present {
+					copy(content[block*testBlockSize+s*sectorSize:], data[s*sectorSize:(s+1)*sectorSize])
+				}
+			}
+		}
+		child.blocks[block] = testBlock{state: PAYLOAD_BLOCK_PARTIALLY_PRESENT, data: data, inChild: inChild}
+	}
+
+	checkReadAt(t, openTestVHDX(t, child.build(), parent.build()), content, rnd)
+}
