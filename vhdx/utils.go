@@ -18,13 +18,6 @@ func divmod(numerator, denominator int64) (quotient, remainder int64) {
 	return numerator / denominator, numerator % denominator
 }
 
-func min32(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 func utf16ToString(b []byte) string {
 	if len(b)%2 != 0 {
 		return ""

@@ -177,9 +177,10 @@ func (v *VHDX) ReadSectors(sector int64, count int64) ([]byte, error) {
 	var sectorsRead bytes.Buffer
 
 	for count > 0 {
-		readCount := min64(count, int64(v.sectorsPerBlock))
-		readSize := readCount * int64(v.sectorSize)
 		block, sectorInBlock := divmod(sector, int64(v.sectorsPerBlock))
+		// The next virtual block can be anywhere in the file, so a read stops at the end of this one.
+		readCount := min64(count, int64(v.sectorsPerBlock)-sectorInBlock)
+		readSize := readCount * int64(v.sectorSize)
 		batEntry, err := v.bat.pb(block)
 		if err != nil {
 			return nil, err
@@ -270,33 +271,35 @@ func (v *VHDX) Size() uint64 {
 	return v.size
 }
 
+// ReadAt implements io.ReaderAt: a read that crosses the end of the disk returns the bytes up to
+// the end and io.EOF.
 func (v *VHDX) ReadAt(p []byte, offset int64) (int, error) {
-	sector := offset / int64(v.sectorSize)
-	offsetInSector := int(offset % int64(v.sectorSize))
-	totalLength := len(p)
-	readData := make([]byte, 0, totalLength)
-
-	for totalLength > 0 {
-		sectorCount := (totalLength + offsetInSector + int(v.sectorSize) - 1) / int(v.sectorSize)
-		data, err := v.ReadSectors(sector, int64(sectorCount))
-		if err != nil {
-			return 0, err
-		}
-		if len(data) < offsetInSector {
-			return 0, io.EOF
-		}
-
-		data = data[offsetInSector:]
-		bytesToRead := min32(len(data), totalLength)
-
-		readData = append(readData, data[:bytesToRead]...)
-		totalLength -= bytesToRead
-		sector += int64(sectorCount)
-		offsetInSector = 0
+	if offset < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if uint64(offset) >= v.size {
+		return 0, io.EOF
+	}
+	var eof error
+	if remaining := v.size - uint64(offset); uint64(len(p)) > remaining {
+		p = p[:remaining]
+		eof = io.EOF
+	}
+	if len(p) == 0 {
+		return 0, eof
 	}
 
-	copy(p, readData)
-	return len(readData), nil
+	sector, offsetInSector := divmod(offset, int64(v.sectorSize))
+	sectorCount := (offsetInSector + int64(len(p)) + int64(v.sectorSize) - 1) / int64(v.sectorSize)
+	data, err := v.ReadSectors(sector, sectorCount)
+	if err != nil {
+		return 0, err
+	}
+	if int64(len(data)) < offsetInSector+int64(len(p)) {
+		return 0, io.ErrUnexpectedEOF
+	}
+
+	return copy(p, data[offsetInSector:]), eof
 }
 
 func openParent(locator map[string]string) (*VHDX, error) {
