@@ -75,17 +75,68 @@ type VHDX struct {
 	chunkRatio      int64
 }
 
+// maxParents is the highest number of parents that an image can have. An image can name itself as
+// its parent, so a chain without a limit may have no end.
+const maxParents = 64
+
 type FileAccessorFn func(string) (io.ReadSeeker, error)
 
+// FileAccessor is the accessor that NewVHDX uses. It is shared by the whole process, so use
+// NewVHDXWithAccessor when images from different places can be open at the same time.
 var FileAccessor FileAccessorFn
 
 var ErrFileAccessorNotAvailable = errors.New("file accessor needed to access for parent and extents from file")
 
+var ErrParentChainTooLong = errors.New("parent chain is too long")
+
+// NewVHDX opens an image and its parents with the global FileAccessor.
 func NewVHDX(fh io.ReadSeeker) (*VHDX, error) {
-	if FileAccessor == nil {
+	return NewVHDXWithAccessor(fh, FileAccessor)
+}
+
+// NewVHDXWithAccessor opens an image and uses accessor for all of its parents. When it returns an
+// error, it has closed the files that accessor returned, if they implement io.Closer. fh always
+// stays open.
+func NewVHDXWithAccessor(fh io.ReadSeeker, accessor FileAccessorFn) (*VHDX, error) {
+	if accessor == nil {
 		return nil, ErrFileAccessorNotAvailable
 	}
 
+	o := &opener{accessor: accessor}
+	vhdx, err := o.openImage(fh, 0)
+	if err != nil {
+		o.close()
+		return nil, err
+	}
+	return vhdx, nil
+}
+
+// opener opens one image together with the files that it names, all with the same accessor.
+type opener struct {
+	accessor FileAccessorFn
+	opened   []io.ReadSeeker
+}
+
+func (o *opener) open(name string) (io.ReadSeeker, error) {
+	fh, err := o.accessor(name)
+	if err != nil {
+		return nil, err
+	}
+	o.opened = append(o.opened, fh)
+	return fh, nil
+}
+
+// close closes the files that came from the accessor, not the ones of the caller.
+func (o *opener) close() {
+	for _, fh := range o.opened {
+		if closer, ok := fh.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+}
+
+// openImage opens the image that is depth parents away from the first one.
+func (o *opener) openImage(fh io.ReadSeeker, depth int) (*VHDX, error) {
 	vhdx := &VHDX{fh: fh}
 
 	if err := binary.Read(fh, binary.LittleEndian, &vhdx.fileIdentifier); err != nil {
@@ -156,7 +207,7 @@ func NewVHDX(fh io.ReadSeeker) (*VHDX, error) {
 		if !bytes.Equal(parentLocatorEntry.typeID[:], VHDX_PARENT_LOCATOR_GUID[:]) {
 			return nil, fmt.Errorf("unknown parent locator type: %v", parentLocatorEntry.typeID)
 		}
-		parent, err := openParent(parentLocatorEntry.entries)
+		parent, err := o.openParent(parentLocatorEntry.entries, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -302,21 +353,25 @@ func (v *VHDX) ReadAt(p []byte, offset int64) (int, error) {
 	return copy(p, data[offsetInSector:]), eof
 }
 
-func openParent(locator map[string]string) (*VHDX, error) {
+func (o *opener) openParent(locator map[string]string, depth int) (*VHDX, error) {
+	if depth >= maxParents {
+		return nil, fmt.Errorf("%w: an image can have at most %d parents", ErrParentChainTooLong, maxParents)
+	}
+
 	fp := strings.ReplaceAll(locator["relative_path"], "\\", "/")
-	fhp, err := FileAccessor(fp)
+	fhp, err := o.open(fp)
 	if err == nil {
-		return NewVHDX(fhp)
+		return o.openImage(fhp, depth+1)
 	}
 	if !os.IsNotExist(err) {
 		return nil, err
 	}
 
 	fp = filepath.Join("/", strings.ReplaceAll(locator["absolute_win32_path"], "\\", "/"))
-	fhp, err = FileAccessor(fp)
+	fhp, err = o.open(fp)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewVHDX(fhp)
+	return o.openImage(fhp, depth+1)
 }
