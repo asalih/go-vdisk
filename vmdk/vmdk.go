@@ -24,17 +24,68 @@ type VMDK struct {
 	Size        int64
 }
 
+// maxParents is the highest number of parents that an image can have. An image can name itself as
+// its parent, so a chain without a limit may have no end.
+const maxParents = 64
+
 type FileAccessorFn func(string) (io.ReadSeeker, error)
 
+// FileAccessor is the accessor that NewVMDK uses. It is shared by the whole process, so use
+// NewVMDKWithAccessor when images from different places can be open at the same time.
 var FileAccessor FileAccessorFn
 
 var ErrFileAccessorNotAvailable = errors.New("file accessor needed to access for parent and extents from file")
 
+var ErrParentChainTooLong = errors.New("parent chain is too long")
+
+// NewVMDK opens an image, its extents and its parents with the global FileAccessor.
 func NewVMDK(fhs []io.ReadSeeker) (*VMDK, error) {
-	if FileAccessor == nil {
+	return NewVMDKWithAccessor(fhs, FileAccessor)
+}
+
+// NewVMDKWithAccessor opens an image and uses accessor for all of its extents and parents. When it
+// returns an error, it has closed the files that accessor returned, if they implement io.Closer.
+// The files in fhs always stay open.
+func NewVMDKWithAccessor(fhs []io.ReadSeeker, accessor FileAccessorFn) (*VMDK, error) {
+	if accessor == nil {
 		return nil, ErrFileAccessorNotAvailable
 	}
 
+	o := &opener{accessor: accessor}
+	vmdk, err := o.openImage(fhs, 0)
+	if err != nil {
+		o.close()
+		return nil, err
+	}
+	return vmdk, nil
+}
+
+// opener opens one image together with the files that it names, all with the same accessor.
+type opener struct {
+	accessor FileAccessorFn
+	opened   []io.ReadSeeker
+}
+
+func (o *opener) open(name string) (io.ReadSeeker, error) {
+	fh, err := o.accessor(name)
+	if err != nil {
+		return nil, err
+	}
+	o.opened = append(o.opened, fh)
+	return fh, nil
+}
+
+// close closes the files that came from the accessor, not the ones of the caller.
+func (o *opener) close() {
+	for _, fh := range o.opened {
+		if closer, ok := fh.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+}
+
+// openImage opens the image that is depth parents away from the first one.
+func (o *opener) openImage(fhs []io.ReadSeeker, depth int) (*VMDK, error) {
 	vmdk := &VMDK{}
 	for _, fh := range fhs {
 		magic := make([]byte, 4)
@@ -62,13 +113,13 @@ func NewVMDK(fhs []io.ReadSeeker) (*VMDK, error) {
 				return nil, err
 			}
 			if vmdk.Descriptor.Attr["parentCID"] != "ffffffff" {
-				vmdk.Parent, err = openParent(vmdk.Descriptor.Attr["parentFileNameHint"])
+				vmdk.Parent, err = o.openParent(vmdk.Descriptor.Attr["parentFileNameHint"], depth)
 				if err != nil {
 					return nil, err
 				}
 			}
 			for _, extent := range vmdk.Descriptor.Extents {
-				extentFile, err := FileAccessor(extent.Filename)
+				extentFile, err := o.open(extent.Filename)
 				if err != nil {
 					return nil, err
 				}
@@ -93,7 +144,7 @@ func NewVMDK(fhs []io.ReadSeeker) (*VMDK, error) {
 				return nil, err
 			}
 			if sparseDisk.descriptor != nil && sparseDisk.descriptor.Attr["parentCID"] != "ffffffff" {
-				sparseDisk.parent, err = openParent(sparseDisk.descriptor.Attr["parentFileNameHint"])
+				sparseDisk.parent, err = o.openParent(sparseDisk.descriptor.Attr["parentFileNameHint"], depth)
 				if err != nil {
 					return nil, err
 				}
@@ -175,12 +226,16 @@ func (v *VMDK) ReadAt(p []byte, offset int64) (int, error) {
 	return len(readData), nil
 }
 
-func openParent(filenameHint string) (*VMDK, error) {
+func (o *opener) openParent(filenameHint string, depth int) (*VMDK, error) {
+	if depth >= maxParents {
+		return nil, fmt.Errorf("%w: an image can have at most %d parents", ErrParentChainTooLong, maxParents)
+	}
+
 	filenameHint = strings.ReplaceAll(filenameHint, "\\", "/")
-	parentFh, err := FileAccessor(filenameHint)
+	parentFh, err := o.open(filenameHint)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewVMDK([]io.ReadSeeker{parentFh})
+	return o.openImage([]io.ReadSeeker{parentFh}, depth+1)
 }
