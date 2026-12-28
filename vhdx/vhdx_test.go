@@ -34,6 +34,8 @@ type testImage struct {
 	size       uint64
 	sectorSize int
 	hasParent  bool
+	// parentName is the relative path of the parent; testParentName when empty.
+	parentName string
 	blocks     []testBlock
 }
 
@@ -82,7 +84,11 @@ func (ti testImage) build() []byte {
 		{LOGICAL_SECTOR_SIZE_GUID, le.AppendUint32(nil, uint32(ti.sectorSize))},
 	}
 	if ti.hasParent {
-		key, value := testUTF16("relative_path"), testUTF16(testParentName)
+		parentName := ti.parentName
+		if parentName == "" {
+			parentName = testParentName
+		}
+		key, value := testUTF16("relative_path"), testUTF16(parentName)
 		locator := make([]byte, 32)
 		guid(locator, VHDX_PARENT_LOCATOR_GUID)
 		le.PutUint16(locator[18:], 1)
